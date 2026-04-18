@@ -20,3 +20,37 @@
 - while (   n--    )    // Comment!
   p #{ n }
 p This should always appear
+
+//- Classic brace-style if/else with pug bodies between
+-if(    foo   ){
+  p body1
+-}else if(   bar   ){
+  p body2
+-}else{
+  p body3
+-    }
+
+//- Opens a non-if block (should format but not break)
+- for (   const k of items   )  {
+  p= k
+-   }
+
+//- While loop
+-while(  moar  ){
+  p looping
+-      }
+
+//- Do / while loop
+-  do  {
+  p iter
+-  } while(   moar   )
+
+//- Bare `{` / `}` pair
+-   {
+  p scoped
+-      }
+
+//- With trailing comments
+- if (foo    ) {     //   opening
+  p body
+-       }    //    closing

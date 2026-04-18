@@ -145,6 +145,7 @@ export interface PugPrinterOptions {
   readonly pugPreserveAttributeBrackets: boolean;
   readonly pugPreserveWhitespace: boolean;
   readonly pugClosingBracketIndentDepth: PugClosingBracketIndentDepth;
+  readonly pugCollapseUnbufferedCode: boolean;
 }
 
 /**
@@ -1823,86 +1824,205 @@ export class PugPrinter {
     return val.slice(0, -1);
   }
 
-  private async formatRawCodeWithFallbackNoElse(
+  /**
+   * Try to format `val` by wrapping it with the given surrounding JS, running
+   * Prettier, then stripping the wrapper back out.
+   *
+   * The strategy object describes:
+   *   - `prefix`: raw JS injected before `val` (plus a trailing newline if non-empty).
+   *   - `suffix`: raw JS injected after `val` (plus a leading newline if non-empty). If `val` has a trailing line/block comment, the suffix is spliced in BEFORE the comment so the comment doesn't hide it from Prettier.
+   *   - `stripPrefix`/`stripSuffix`: regexes anchored with `^`/`$` that match Prettier's formatted rendering of the wrapper so we can remove it.
+   *
+   * @param val The raw JS to format.
+   * @param useSemi Whether Prettier should emit trailing semicolons.
+   * @param strategy The wrap/unwrap strategy to attempt.
+   * @param strategy.prefix Raw JS injected before `val`.
+   * @param strategy.suffix Raw JS injected after `val`.
+   * @param strategy.stripPrefix Regex anchored with `^` that matches Prettier's rendering of the prefix.
+   * @param strategy.stripSuffix Regex anchored with `$` that matches Prettier's rendering of the suffix.
+   * @returns The formatted `val`, with the wrapper stripped back out.
+   */
+  private async tryWrapStrategy(
     val: string,
     useSemi: boolean,
+    strategy: {
+      prefix: string;
+      suffix: string;
+      stripPrefix: RegExp;
+      stripSuffix: RegExp;
+    },
   ): Promise<string> {
-    try {
-      return await this.formatRawCode(val, useSemi);
-    } catch (error: unknown) {
-      if (!(error instanceof SyntaxError)) throw error;
+    const { prefix, suffix, stripPrefix, stripSuffix } = strategy;
 
-      const m: RegExpExecArray | null = /Unexpected token \(1:(\d+)\)/.exec(
-        error.message,
-      );
-      const n: number = Number(m?.[1]);
-
-      // If the error is not from the very end of the code, then this fallback approach won't work, so we throw the original error.
-      if (val.length + 1 !== n) throw error;
-
-      // At this point, we know the SyntaxError is from the fact that there's no statement after our val's statement, implying we likely need a block after it. Using an empty block to get babel to parse it without affecting the code semantics.
-      // Example: `if (foo)` is not valid JS on its own, but `if (foo) {}` is.
-      try {
-        // Look for comments at the end of the line, since we have to insert the block in between the statement and the comment or else the block will potentially be commented out
-        const commentIndex: number = val.search(/\/(?:\/|\*).*$/);
-        if (commentIndex === -1) {
-          val += '{}';
-        } else {
-          val = `${val.slice(0, commentIndex)}{}${val.slice(commentIndex)}`;
-        }
-
-        val = await this.formatRawCode(val, useSemi);
-
-        /*
-        Strip out the empty block, which prettier has now formatted to split across two lines, and if there was a comment, it's now at the end of the second line. The first \s is to account for the space prettier inserted between the statement and the empty block.
-        Input:
-        `if (foo)   // comment`
-
-        Transformed:
-        `if (foo)   {}// comment`
-
-        Initial formatted:
-        `if (foo) {
-         } // comment`
-
-        Final formatted:
-        `if (foo) // comment`
-        */
-        const ma: RegExpExecArray | null = /\s{\n?}(.*)$/.exec(val);
-        if (!ma) throw new Error('No follow-up block found');
-
-        const comment: string | undefined = ma[1];
-
-        val = val.slice(0, ma.index) + (comment ?? '');
-        return val.trim();
-      } catch (secondError: unknown) {
-        logger.debug('[PugPrinter] fallback format error', secondError);
-        // throw original error since our fallback didn't work
-        throw error;
-      }
+    let wrappedMiddle: string = val;
+    if (suffix) {
+      // Insert the suffix before any trailing `//` or `/*` comment so the
+      // comment can't hide it from Prettier.
+      const commentIndex: number = val.search(/\/(?:\/|\*).*$/);
+      wrappedMiddle =
+        commentIndex === -1
+          ? `${val}${suffix}`
+          : `${val.slice(0, commentIndex)}${suffix}${val.slice(commentIndex)}`;
     }
+
+    const wrapped: string = `${prefix}${wrappedMiddle}`;
+    let formatted: string = await this.formatRawCode(wrapped, useSemi);
+
+    if (stripSuffix.source !== '(?:)') {
+      const suffixMatch: RegExpExecArray | null = stripSuffix.exec(formatted);
+      if (!suffixMatch) {
+        throw new Error('Wrapper suffix not found in formatted output');
+      }
+
+      // Remove the matched wrapper span but keep anything before and after it
+      // (e.g. a trailing comment that Prettier pushed past the inserted `{}`).
+      formatted =
+        formatted.slice(0, suffixMatch.index) +
+        formatted.slice(suffixMatch.index + suffixMatch[0].length);
+    }
+
+    if (stripPrefix.source !== '(?:)') {
+      const prefixMatch: RegExpExecArray | null = stripPrefix.exec(formatted);
+      if (!prefixMatch) {
+        throw new Error('Wrapper prefix not found in formatted output');
+      }
+
+      formatted = formatted.slice(prefixMatch[0].length);
+    }
+
+    return formatted.trim();
   }
 
-  // Since every line is parsed independently, babel will throw a SyntaxError if the line of code is only valid when there is another statement after it, or if the line starts with `else if` or `else`. This is a hack to get babel to properly parse what would otherwise be an invalid standalone JS line (e.g., `if (foo)`, `else if (bar)`, `else`)
+  /**
+   * Format a single line of raw JS, trying increasingly-creative wrappings
+   * when Prettier rejects the bare line. Each wrap provides the minimum
+   * surrounding syntax that lets a snippet parse on its own (e.g. `if (foo)`,
+   * `}`, `} else {`, `if (foo) {`, `for (x of ys) {`, `do {`, `} while (n)`,
+   * bare `{`, etc.).
+   *
+   * @param val The raw JS to format.
+   * @param useSemi Whether Prettier should emit trailing semicolons.
+   * @returns The formatted `val`.
+   * @throws {SyntaxError} The original `SyntaxError` from Prettier when no strategy works.
+   */
   private async formatRawCodeWithFallback(
     val: string,
     useSemi: boolean,
   ): Promise<string> {
-    if (val.startsWith('else')) {
-      // If the code starts with `else`, then we can format the code without the `else` keyword, and then add it back onto the start.
-      // We can call the same helper function in each case, just with different inputs, so we can easily handle all `if`, `else if`, and `else` cases without having to write out each one.
-      const noElse: string = await this.formatRawCodeWithFallbackNoElse(
-        val.slice(4),
-        useSemi,
-      );
-      // `noElse` will either be an empty string or it will contain a comment. Now we just prepend `else` onto the start and trim in case `noElse` is empty
-      return `else ${noElse}`.trim();
-    } else {
-      return await this.formatRawCodeWithFallbackNoElse(val, useSemi);
+    // Strategy 1: as-is (covers normal valid statements).
+    let firstError: unknown;
+    try {
+      return await this.formatRawCode(val, useSemi);
+    } catch (error: unknown) {
+      if (!(error instanceof SyntaxError)) throw error;
+      firstError = error;
     }
+
+    // Strategies 2..N: wrap with bits of syntactic scaffolding. First match wins.
+    const strategies: Array<{
+      prefix: string;
+      suffix: string;
+      stripPrefix: RegExp;
+      stripSuffix: RegExp;
+    }> = [
+      // Trailing block needed. E.g. `if (foo)` -> `if (foo){}`.
+      // Prettier expands `{}` to ` {\n}`, which this regex matches. The
+      // fallback also preserves any trailing comment attached to val.
+      {
+        prefix: '',
+        suffix: '{}',
+        stripPrefix: /^/,
+        stripSuffix: /\s\{\n?\}(?=[^\n]*$)/,
+      },
+      // Opens a block. E.g. `if (foo) {`, `function f() {`, `for (x of ys) {`,
+      // `while (x) {`, `class Foo {`, `switch (x) {`.
+      {
+        prefix: '',
+        suffix: '\n}',
+        stripPrefix: /^/,
+        stripSuffix: /\n\}(?=[^\n]*$)/,
+      },
+      // Closes a block without reopening. E.g. `}`, `} while (n)` would
+      // naturally want to match here too but Prettier rejects a bare `while`
+      // after `}` without a body, so do-while is handled separately below.
+      {
+        prefix: 'if (0) {\n',
+        suffix: '',
+        stripPrefix: /^if \(0\) \{\n/,
+        stripSuffix: /(?:)/,
+      },
+      // Closes and reopens. E.g. `} else {`, `} else if (x) {`.
+      {
+        prefix: 'if (0) {\n',
+        suffix: '\n}',
+        stripPrefix: /^if \(0\) \{\n/,
+        stripSuffix: /\n\}(?=[^\n]*$)/,
+      },
+      // `do {` — needs a matching `while (...)`. Prettier collapses the empty
+      // body so we strip `} while (0);` from the end regardless of `;` / spaces.
+      {
+        prefix: '',
+        suffix: '\n} while (0)',
+        stripPrefix: /^/,
+        stripSuffix: /\}\s*while\s*\(0\);?\s*$/,
+      },
+      // `} while (n)` / `} while (n);` — closes a do-block. Prefix opens one.
+      {
+        prefix: 'do {\n',
+        suffix: '',
+        stripPrefix: /^do \{\s*/,
+        stripSuffix: /(?:)/,
+      },
+      // Bare `{` opens an anonymous block that encloses what follows. The
+      // placeholder `x;` keeps the block non-empty so Prettier doesn't collapse
+      // it and we can reliably identify the injected suffix.
+      {
+        prefix: '',
+        suffix: '\nx;\n}',
+        stripPrefix: /^/,
+        stripSuffix: /\n\s*x;\n\}\s*$/,
+      },
+    ];
+
+    for (const strategy of strategies) {
+      try {
+        return await this.tryWrapStrategy(val, useSemi, strategy);
+      } catch (error: unknown) {
+        if (!(error instanceof SyntaxError) && !(error instanceof Error)) {
+          throw error;
+        }
+
+        logger.debug('[PugPrinter] wrap strategy failed', strategy, error);
+      }
+    }
+
+    // `- else` / `- else if (foo)` are emitted as code tokens whose val starts
+    // with `else`. Prettier can't parse that as a top-level statement, so
+    // format the remainder without the leading `else` and re-prepend it.
+    if (val.startsWith('else')) {
+      try {
+        const noElse: string = await this.formatRawCodeWithFallback(
+          val.slice(4),
+          useSemi,
+        );
+        return `else ${noElse}`.trim();
+      } catch (error: unknown) {
+        logger.debug('[PugPrinter] else-slice fallback failed', error);
+      }
+    }
+
+    throw firstError;
   }
 
   private async code(token: CodeToken): Promise<string> {
+    if (this.options.pugCollapseUnbufferedCode && !token.buffer) {
+      const collapsed: string | null =
+        await this.tryCollapseUnbufferedCode(token);
+      if (collapsed !== null) {
+        return collapsed;
+      }
+    }
+
     let result: string = this.computedIndent;
     if (!token.mustEscape && token.buffer) {
       result += '!';
@@ -1930,6 +2050,85 @@ export class PugPrinter {
     }
 
     result += ` ${val}`;
+    return result;
+  }
+
+  /**
+   * Collapse a run of consecutive unbuffered `code` tokens into a single pug
+   * blockcode.
+   *
+   * When `pugCollapseUnbufferedCode` is enabled, look ahead for a run of
+   * consecutive non-buffered `code` tokens separated only by `newline` tokens,
+   * and collapse them into a single pug blockcode (`-` followed by indented
+   * JS). The combined JS is formatted with Prettier's babel parser so
+   * multi-line constructs like an `if` block split across several `-` lines
+   * are formatted as a unit. Falls back to verbatim content if Prettier
+   * cannot parse the combined source.
+   *
+   * @param token The starting `code` token of the potential run.
+   * @returns The emitted blockcode string, or `null` if the current token does not start a qualifying run (caller should fall back to the default per-line formatting).
+   */
+  private async tryCollapseUnbufferedCode(
+    token: CodeToken,
+  ): Promise<string | null> {
+    // `token` is the token currently being processed at `this.currentIndex`.
+    void token;
+    // Walk forward: newline, code(non-buffer), newline, code(non-buffer), ...
+    // Any other token type breaks the run.
+    const runIndices: number[] = [this.currentIndex];
+    let scanIndex: number = this.currentIndex + 1;
+    while (scanIndex < this.tokens.length - 1) {
+      const maybeNewline: Token | undefined = this.tokens[scanIndex];
+      if (maybeNewline?.type !== 'newline') {
+        break;
+      }
+
+      const maybeCode: Token | undefined = this.tokens[scanIndex + 1];
+      if (maybeCode?.type !== 'code' || maybeCode.buffer) {
+        break;
+      }
+
+      runIndices.push(scanIndex + 1);
+      scanIndex += 2;
+    }
+
+    if (runIndices.length < 2) {
+      return null;
+    }
+
+    const vals: string[] = runIndices.map(
+      (i) => (this.tokens[i] as CodeToken).val,
+    );
+
+    let bodyLines: string[];
+    try {
+      const combined: string = await format(vals.join('\n'), {
+        parser: 'babel',
+        ...this.codeInterpolationOptions,
+        semi: this.options.pugSemi,
+        endOfLine: 'lf',
+      });
+      // Prettier always appends a trailing newline; drop the empty final line.
+      const split: string[] = combined.split('\n');
+      if (split.at(-1) === '') {
+        split.pop();
+      }
+
+      bodyLines = split;
+    } catch (error: unknown) {
+      logger.warn('[PugPrinter]:', error);
+      bodyLines = vals;
+    }
+
+    const bodyIndent: string = this.indentString.repeat(this.indentLevel + 1);
+    let result: string = `${this.computedIndent}-`;
+    for (const line of bodyLines) {
+      result += line.length > 0 ? `\n${bodyIndent}${line}` : '\n';
+    }
+
+    // Advance to the last `code` token in the run so the main loop's next
+    // iteration picks up the following `newline` token as expected.
+    this.currentIndex = runIndices.at(-1) as number;
     return result;
   }
 

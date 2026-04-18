@@ -22,6 +22,7 @@ import { PUG_ATTRIBUTE_SEPARATOR_OPTION } from './pug-attribute-separator';
 import { PUG_CLASS_LOCATION } from './pug-class-location';
 import { PUG_CLASS_NOTATION } from './pug-class-notation';
 import { PUG_CLOSING_BRACKET_INDENT_DEPTH_OPTION } from './pug-closing-bracket-indent-depth';
+import { PUG_COLLAPSE_UNBUFFERED_CODE } from './pug-collapse-unbuffered-code';
 import { PUG_COMMENT_PRESERVE_SPACES_OPTION } from './pug-comment-preserve-spaces';
 import { PUG_EXPLICIT_DIV } from './pug-explicit-div';
 import { PUG_FRAMEWORK } from './pug-framework';
@@ -64,6 +65,7 @@ export const options: SupportOptions = {
   pugFramework: PUG_FRAMEWORK,
   pugPreserveAttributeBrackets: PUG_PRESERVE_ATTRIBUTE_BRACKETS,
   pugPreserveWhitespace: PUG_PRESERVE_WHITESPACE,
+  pugCollapseUnbufferedCode: PUG_COLLAPSE_UNBUFFERED_CODE,
 };
 
 export { CATEGORY_PUG } from './constants';

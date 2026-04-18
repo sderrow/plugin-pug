@@ -1,0 +1,23 @@
+//- Basic 3-line if/body/} collapse
+- if (obj1.a === obj2.b) {
+- obj.d = obj.a;
+- }
+
+//- Child block breaker: `- if (foo)` has a pug body so it is not part of the run
+- if (foo)
+  p hello
+- const x = 1;
+- const y = 2;
+
+//- Comment breaker: a `//-` between `-` lines prevents collapsing
+- const a = 1;
+//- keep me separate
+- const b = 2;
+
+//- Two independent `- var` statements collapse into one blockcode
+- var foo = 'bar'
+- var list = [1,2,3]
+
+//- Invalid combined JS falls back to verbatim lines inside the blockcode
+- } else {
+- }

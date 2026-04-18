@@ -66,4 +66,6 @@ export interface PugParserOptions
   pugPreserveAttributeBrackets: boolean;
 
   pugPreserveWhitespace: boolean;
+
+  pugCollapseUnbufferedCode: boolean;
 }

@@ -154,5 +154,12 @@ declare module 'prettier' {
      * @default true
      */
     pugPreserveWhitespace?: PugParserOptions['pugPreserveWhitespace'];
+    /**
+     * Collapse sequential unbuffered code (`-`) lines into a single pug blockcode
+     * so the combined JS is formatted by Prettier as one unit.
+     *
+     * @default false
+     */
+    pugCollapseUnbufferedCode?: PugParserOptions['pugCollapseUnbufferedCode'];
   }
 }
