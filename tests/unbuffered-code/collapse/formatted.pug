@@ -25,3 +25,31 @@
 -
   } else {
   }
+
+//- Indented child `-` lines absorb into the parent block via auto-injected braces
+each item in warnings
+  -
+    if (!groupedByRule[item.ruleName]) {
+      groupedByRule[item.ruleName] = [];
+    }
+    groupedByRule[item.ruleName].push(item);
+
+//- Already-braced parent shouldn't get double braces injected
+-
+  if (a) {
+    doFirst();
+    doSecond();
+  }
+
+//- Tag breaker inside an indented body still collapses sibling `-` lines on the same level
+- if (cond)
+  -
+    first = 1;
+    second = 2;
+  p body
+- after = 3;
+
+//- Don't absorb a parent `-` whose body is a non-`-` indented block (would yield invalid JS)
+- const halfLength = Math.ceil(customFieldsData.length / 2);
+- for (var i = 0; i < halfLength; i++)
+  +subheaderAttribute(customFieldsData[i].name, customFieldsData[i].value)

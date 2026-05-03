@@ -2058,12 +2058,23 @@ export class PugPrinter {
    * blockcode.
    *
    * When `pugCollapseUnbufferedCode` is enabled, look ahead for a run of
-   * consecutive non-buffered `code` tokens separated only by `newline` tokens,
-   * and collapse them into a single pug blockcode (`-` followed by indented
-   * JS). The combined JS is formatted with Prettier's babel parser so
-   * multi-line constructs like an `if` block split across several `-` lines
-   * are formatted as a unit. Falls back to verbatim content if Prettier
-   * cannot parse the combined source.
+   * non-buffered `code` tokens separated only by `newline`, `indent` and
+   * `outdent` tokens, and collapse them into a single pug blockcode (`-`
+   * followed by indented JS). The combined JS is formatted with Prettier's
+   * babel parser so multi-line constructs like an `if` block split across
+   * several `-` lines are formatted as a unit.
+   *
+   * Indented runs (e.g. an `if (cond)` whose body is more `-` lines on a
+   * deeper level) are absorbed too: when the scanner crosses an `indent`
+   * token, a `{` is appended to the previous line (unless it already ends
+   * with one) and a matching `}` is emitted on the corresponding `outdent`
+   * so Prettier sees an explicit block. The scanner only commits absorption
+   * up to the last point where indentation has returned to the starting
+   * depth; any unbalanced trailing indentation is left for the outer
+   * printer to handle, keeping its `indentLevel` state consistent.
+   *
+   * Falls back to verbatim content if Prettier cannot parse the combined
+   * source.
    *
    * @param token The starting `code` token of the potential run.
    * @returns The emitted blockcode string, or `null` if the current token does not start a qualifying run (caller should fall back to the default per-line formatting).
@@ -2071,38 +2082,144 @@ export class PugPrinter {
   private async tryCollapseUnbufferedCode(
     token: CodeToken,
   ): Promise<string | null> {
-    // `token` is the token currently being processed at `this.currentIndex`.
     void token;
-    // Walk forward: newline, code(non-buffer), newline, code(non-buffer), ...
-    // Any other token type breaks the run.
-    const runIndices: number[] = [this.currentIndex];
-    let scanIndex: number = this.currentIndex + 1;
-    while (scanIndex < this.tokens.length - 1) {
-      const maybeNewline: Token | undefined = this.tokens[scanIndex];
-      if (maybeNewline?.type !== 'newline') {
-        break;
-      }
 
-      const maybeCode: Token | undefined = this.tokens[scanIndex + 1];
-      if (maybeCode?.type !== 'code' || maybeCode.buffer) {
-        break;
-      }
-
-      runIndices.push(scanIndex + 1);
-      scanIndex += 2;
+    /**
+     * One absorbed code token plus its pug nesting depth relative to the
+     * starting code token (depth 0 = same level as the run's first line).
+     */
+    interface RunEntry {
+      depth: number;
+      val: string;
     }
 
-    if (runIndices.length < 2) {
+    /**
+     * A point in the scan where the run was depth-balanced (back to depth 0).
+     * Trimming the run to a safe checkpoint guarantees the consumed
+     * `indent`/`outdent` tokens net to zero, so the outer printer's
+     * `indentLevel` stays consistent after we set `currentIndex`.
+     */
+    interface SafePoint {
+      tokenIndex: number;
+      runLen: number;
+    }
+
+    const startIndex: number = this.currentIndex;
+    const entries: RunEntry[] = [
+      { depth: 0, val: (this.tokens[startIndex] as CodeToken).val },
+    ];
+    const safePoints: SafePoint[] = [{ tokenIndex: startIndex, runLen: 1 }];
+
+    let depth: number = 0;
+    let scanIndex: number = startIndex + 1;
+    scanLoop: while (scanIndex < this.tokens.length) {
+      const tok: Token | undefined = this.tokens[scanIndex];
+      if (!tok) break;
+      switch (tok.type) {
+        case 'newline': {
+          scanIndex++;
+          break;
+        }
+
+        case 'indent': {
+          depth++;
+          scanIndex++;
+          break;
+        }
+
+        case 'outdent': {
+          if (depth === 0) {
+            break scanLoop;
+          }
+
+          depth--;
+          if (depth === 0) {
+            safePoints.push({
+              tokenIndex: scanIndex,
+              runLen: entries.length,
+            });
+          }
+
+          scanIndex++;
+          break;
+        }
+
+        case 'code': {
+          if (tok.buffer) {
+            break scanLoop;
+          }
+
+          entries.push({ depth, val: tok.val });
+          if (depth === 0) {
+            safePoints.push({
+              tokenIndex: scanIndex,
+              runLen: entries.length,
+            });
+          }
+
+          scanIndex++;
+          break;
+        }
+
+        default: {
+          break scanLoop;
+        }
+      }
+    }
+
+    // We broke at depth > 0, meaning we crossed an `indent` after the last
+    // depth-balanced code without finding another `code` at the deeper
+    // level. The last safe code is therefore the pug parent of an indented
+    // non-`-` body (e.g. `- for (...)` followed by a `+mixin(...)` call) —
+    // don't absorb it; let the per-line formatter handle it via the wrap
+    // strategies in `formatRawCodeWithFallback`.
+    if (depth > 0) {
+      safePoints.pop();
+    }
+
+    const finalSafe: SafePoint | undefined = safePoints.at(-1);
+    if (!finalSafe || finalSafe.runLen < 2) {
       return null;
     }
 
-    const vals: string[] = runIndices.map(
-      (i) => (this.tokens[i] as CodeToken).val,
-    );
+    entries.length = finalSafe.runLen;
+
+    // Build the JS source, injecting `{`/`}` for indented child runs unless
+    // the parent line already ends with `{`.
+    const lines: string[] = [];
+    const braceStack: boolean[] = [];
+    let prevDepth: number = 0;
+    for (const entry of entries) {
+      while (prevDepth < entry.depth) {
+        const lastIdx: number = lines.length - 1;
+        const lastLine: string = lines[lastIdx] ?? '';
+        const needsBrace: boolean = !lastLine.trimEnd().endsWith('{');
+        if (needsBrace && lastIdx >= 0) {
+          lines[lastIdx] = `${lastLine} {`;
+        }
+
+        braceStack.push(needsBrace);
+        prevDepth++;
+      }
+
+      while (prevDepth > entry.depth) {
+        const wasInjected: boolean = braceStack.pop() ?? false;
+        if (wasInjected) lines.push('}');
+        prevDepth--;
+      }
+
+      lines.push(entry.val);
+    }
+
+    while (prevDepth > 0) {
+      const wasInjected: boolean = braceStack.pop() ?? false;
+      if (wasInjected) lines.push('}');
+      prevDepth--;
+    }
 
     let bodyLines: string[];
     try {
-      const combined: string = await format(vals.join('\n'), {
+      const combined: string = await format(lines.join('\n'), {
         parser: 'babel',
         ...this.codeInterpolationOptions,
         semi: this.options.pugSemi,
@@ -2117,7 +2234,7 @@ export class PugPrinter {
       bodyLines = split;
     } catch (error: unknown) {
       logger.warn('[PugPrinter]:', error);
-      bodyLines = vals;
+      bodyLines = lines;
     }
 
     const bodyIndent: string = this.indentString.repeat(this.indentLevel + 1);
@@ -2126,9 +2243,10 @@ export class PugPrinter {
       result += line.length > 0 ? `\n${bodyIndent}${line}` : '\n';
     }
 
-    // Advance to the last `code` token in the run so the main loop's next
-    // iteration picks up the following `newline` token as expected.
-    this.currentIndex = runIndices.at(-1) as number;
+    // Advance past the last depth-balanced token so the outer printer's
+    // `indentLevel` stays consistent (we've consumed an equal number of
+    // `indent` and `outdent` tokens).
+    this.currentIndex = finalSafe.tokenIndex;
     return result;
   }
 
